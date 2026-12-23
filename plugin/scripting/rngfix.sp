@@ -6,7 +6,7 @@
 #pragma semicolon 1
 #pragma newdecls required
 
-#define PLUGIN_VERSION "2.0.0"
+#define PLUGIN_VERSION "2.0.1"
 
 public Plugin myinfo =
 {
@@ -131,6 +131,7 @@ int g_iTouchFlagsCleared;
 int g_iButtons[MAXPLAYERS+1];
 float g_vVel[MAXPLAYERS+1][3];
 float g_vAngles[MAXPLAYERS+1][3];
+float g_flMaxSpeed[MAXPLAYERS+1];	// max speed the engine used on the player's last walking tick, 0.0 = not known yet
 int g_iOldButtons[MAXPLAYERS+1];
 
 int g_iLastTickPredicted[MAXPLAYERS+1];
@@ -225,6 +226,7 @@ ConVar g_cvAutoBunnyHopping;
 
 Handle g_hPassesTriggerFilters;
 Handle g_hProcessMovementHookPre;
+Handle g_hProcessMovementHookPost;
 Address g_IServerGameEnts;
 Handle g_hMarkEntitiesAsTouching;
 
@@ -419,6 +421,11 @@ void LoadGameData()
 	DHookAddParam(g_hProcessMovementHookPre, HookParamType_ObjectPtr);
 	DHookRaw(g_hProcessMovementHookPre, false, IGameMovement);
 
+	g_hProcessMovementHookPost = DHookCreate(offset, HookType_Raw, ReturnType_Void, ThisPointer_Ignore, DHook_ProcessMovementPost);
+	DHookAddParam(g_hProcessMovementHookPost, HookParamType_CBaseEntity);
+	DHookAddParam(g_hProcessMovementHookPost, HookParamType_ObjectPtr);
+	DHookRaw(g_hProcessMovementHookPost, true, IGameMovement);
+
 	g_iCMoveData_ForwardMove = GetMoveDataOffset(gamedataConf, "CMoveData::m_flForwardMove");
 	g_iCMoveData_SideMove    = GetMoveDataOffset(gamedataConf, "CMoveData::m_flSideMove");
 	g_iCMoveData_MaxSpeed    = GetMoveDataOffset(gamedataConf, "CMoveData::m_flMaxSpeed");
@@ -576,6 +583,7 @@ public void OnClientConnected(int client)
 	for (int i = 0; i < sizeof(g_bTouchingTrigger[]); i++) g_bTouchingTrigger[client][i] = false;
 	ResetClientStats(client);
 	g_flSubtickCredit[client] = 0.0;
+	g_flMaxSpeed[client] = 0.0;
 
 	// g_iTick restarts on every map change, so tick stamps from the last map would otherwise read as
 	// "in the future" (a stale teleport tick dropped every jump credit as "teleported").
@@ -832,7 +840,7 @@ void CheckJumpButton(int client, float velocity[3])
 	FinishGravity(client, velocity);
 }
 
-void AirAccelerate(int client, float velocity[3], Handle hParams)
+void AirAccelerate(int client, float velocity[3])
 {
 	// This also includes the initial parts of AirMove()
 
@@ -849,8 +857,10 @@ void AirAccelerate(int client, float velocity[3], Handle hParams)
 	for (int i = 0; i < 2; i++)	wishvel[i] = fore[i] * g_vVel[client][0] + side[i] * g_vVel[client][1];
 
 	float wishspeed = NormalizeVector(wishvel, wishdir);
-	float m_flMaxSpeed = DHookGetParamObjectPtrVar(hParams, 2, g_iCMoveData_MaxSpeed, ObjectValueType_Float);
-	if (wishspeed > m_flMaxSpeed && m_flMaxSpeed != 0.0) wishspeed = m_flMaxSpeed;
+	// Not from MoveData: all players share it and the engine only sets the max speed inside ProcessMovement, so here
+	// it still holds the value of whoever moved last (1.0 for a frozen player).
+	float maxSpeed = g_flMaxSpeed[client];
+	if (wishspeed > maxSpeed && maxSpeed != 0.0) wishspeed = maxSpeed;
 
 	if (wishspeed)
 	{
@@ -1284,6 +1294,19 @@ public MRESReturn DHook_ProcessMovementPre(Handle hParams)
 	return MRES_Ignored;
 }
 
+public MRESReturn DHook_ProcessMovementPost(Handle hParams)
+{
+	int client = DHookGetParam(hParams, 1);
+
+	// Walking ticks only, so the first tick after a freeze doesn't start from the frozen value.
+	if (GetEntityMoveType(client) == MOVETYPE_WALK)
+	{
+		g_flMaxSpeed[client] = DHookGetParamObjectPtrVar(hParams, 2, g_iCMoveData_MaxSpeed, ObjectValueType_Float);
+	}
+
+	return MRES_Ignored;
+}
+
 void RunPreTickChecks(int client, Handle hParams)
 {
 	// Recreate enough of CGameMovement::ProcessMovement to predict if fixes are needed.
@@ -1336,7 +1359,7 @@ void RunPreTickChecks(int client, Handle hParams)
 
 	CheckVelocity(velocity);
 
-	AirAccelerate(client, velocity, hParams);
+	AirAccelerate(client, velocity);
 
 	// StartGravity dealt with Z basevelocity.
 	baseVelocity[2] = 0.0;
